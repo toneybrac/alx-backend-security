@@ -1,142 +1,161 @@
+# ip_tracking/middleware.py
 import logging
 import requests
+import json
 from django.http import HttpResponseForbidden
 from django.utils import timezone
+from django.utils.deprecation import MiddlewareMixin
 from django.core.cache import cache
-from ip_tracking.models import RequestLog, BlockedIP
-import json
-import time
+from django.conf import settings
+from .models import RequestLog, BlockedIP
 
 logger = logging.getLogger(__name__)
 
-class IPLoggingMiddleware:
+class IPLoggingMiddleware(MiddlewareMixin):
     """
-    Middleware to log IP addresses, timestamps, and request paths.
+    Middleware to log IP address, geolocation, and block blacklisted IPs
     """
     
-    def __init__(self, get_response):
-        """
-        Initialize the middleware.
-        """
-        self.get_response = get_response
-    
-    def __call__(self, request):
-        """
-        Process the request and log the details.
-        """
-        # Check if IP is blocked
-        if self._is_ip_blocked(request):
-            return HttpResponseForbidden("Access Denied: Your IP address has been blocked.")
-        
-        # Process the request first to get the response
-        response = self.get_response(request)
-        
-        # Log the request details with geolocation
-        self._log_request(request)
-        
-        return response
-    
-    def _get_client_ip(self, request):
-        """
-        Extract the client IP address from the request.
-        Handles proxy servers by checking HTTP_X_FORWARDED_FOR.
-        """
-        # Try multiple headers to get the real IP
-        forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
-        if forwarded_for:
-            # HTTP_X_FORWARDED_FOR can contain multiple IPs, take the first one
-            ip = forwarded_for.split(',')[0].strip()
+    def get_client_ip(self, request):
+        """Extract client IP from request"""
+        x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
+        if x_forwarded_for:
+            ip_address = x_forwarded_for.split(',')[0].strip()
         else:
-            ip = request.META.get('HTTP_X_REAL_IP')
-            if not ip:
-                ip = request.META.get('REMOTE_ADDR', '')
-        return ip
+            ip_address = request.META.get('REMOTE_ADDR')
+        return ip_address
     
-    def _is_ip_blocked(self, request):
+    def get_geolocation(self, ip_address):
         """
-        Check if the client IP is in the blocked list.
+        Get geolocation data for an IP address
+        Caches results for 24 hours to avoid API rate limits
         """
-        ip_address = self._get_client_ip(request)
+        cache_key = f'geo_{ip_address}'
+        geo_data = cache.get(cache_key)
         
-        # Check private/local IPs (don't block them)
-        if ip_address.startswith(('127.', '10.', '192.168.', '172.')):
-            return False
-            
-        return BlockedIP.objects.filter(ip_address=ip_address).exists()
+        if geo_data is None:
+            try:
+                # Using ipinfo.io API (you'll need to set API key in settings)
+                api_key = getattr(settings, 'IPINFO_API_KEY', None)
+                
+                if api_key:
+                    response = requests.get(
+                        f'https://ipinfo.io/{ip_address}/json',
+                        params={'token': api_key},
+                        timeout=5
+                    )
+                else:
+                    # Fallback to free API (with rate limits)
+                    response = requests.get(
+                        f'http://ip-api.com/json/{ip_address}',
+                        params={'fields': 'status,country,city,lat,lon,isp'},
+                        timeout=5
+                    )
+                
+                if response.status_code == 200:
+                    data = response.json()
+                    
+                    if api_key:
+                        # ipinfo.io format
+                        geo_data = {
+                            'country': data.get('country', ''),
+                            'city': data.get('city', ''),
+                            'latitude': float(data.get('loc', '0,0').split(',')[0]) if data.get('loc') else None,
+                            'longitude': float(data.get('loc', '0,0').split(',')[1]) if data.get('loc') else None,
+                            'isp': data.get('org', ''),
+                        }
+                    else:
+                        # ip-api.com format
+                        if data.get('status') == 'success':
+                            geo_data = {
+                                'country': data.get('country', ''),
+                                'city': data.get('city', ''),
+                                'latitude': data.get('lat'),
+                                'longitude': data.get('lon'),
+                                'isp': data.get('isp', ''),
+                            }
+                        else:
+                            geo_data = None
+                    
+                    # Cache for 24 hours if we got valid data
+                    if geo_data and geo_data.get('country'):
+                        cache.set(cache_key, geo_data, 86400)  # 24 hours
+                        logger.debug(f"Cached geolocation for IP: {ip_address}")
+                else:
+                    logger.warning(f"Geolocation API returned status {response.status_code}")
+                    geo_data = None
+                    
+            except requests.RequestException as e:
+                logger.error(f"Geolocation API error: {str(e)}")
+                geo_data = None
+            except Exception as e:
+                logger.error(f"Unexpected error in geolocation: {str(e)}")
+                geo_data = None
+        
+        return geo_data or {}
     
-    def _get_geolocation(self, ip_address):
+    def is_ip_blocked(self, ip_address):
+        """Check if IP is in blacklist (with caching for performance)"""
+        cache_key = f'blocked_ip_{ip_address}'
+        is_blocked = cache.get(cache_key)
+        
+        if is_blocked is None:
+            # Cache miss - check database
+            try:
+                blocked_ip = BlockedIP.objects.get(
+                    ip_address=ip_address,
+                    is_active=True
+                )
+                # Check if expired
+                if blocked_ip.is_expired():
+                    blocked_ip.is_active = False
+                    blocked_ip.save()
+                    is_blocked = False
+                else:
+                    is_blocked = True
+                
+                # Cache for 5 minutes
+                cache.set(cache_key, is_blocked, 300)
+                
+            except BlockedIP.DoesNotExist:
+                is_blocked = False
+                cache.set(cache_key, is_blocked, 300)
+        
+        return is_blocked
+    
+    def process_request(self, request):
         """
-        Get geolocation data for an IP address using ipapi.co free API.
-        Uses cache to avoid repeated API calls.
+        Process each request: check blacklist, get geolocation, and log
         """
-        # Skip geolocation for private IPs
-        if ip_address.startswith(('127.', '10.', '192.168.', '172.', '::1')):
-            return None, None
+        ip_address = self.get_client_ip(request)
         
-        # Check cache first (24 hours)
-        cache_key = f'geolocation_{ip_address}'
-        cached_data = cache.get(cache_key)
+        # Check if IP is blocked
+        if self.is_ip_blocked(ip_address):
+            logger.warning(f"Blocked request from blacklisted IP: {ip_address}")
+            return HttpResponseForbidden("Your IP has been blocked.")
         
-        if cached_data:
-            return cached_data.get('country'), cached_data.get('city')
+        # Get geolocation data
+        geo_data = self.get_geolocation(ip_address)
         
+        # Log the request with geolocation
         try:
-            # Use ipapi.co free service (no API key needed for basic info)
-            # You can also use other services like ipinfo.io, ipgeolocation.io
-            response = requests.get(
-                f'https://ipapi.co/{ip_address}/json/',
-                timeout=2,
-                headers={
-                    'User-Agent': 'DjangoIPMiddleware/1.0'
-                }
-            )
-            
-            if response.status_code == 200:
-                data = response.json()
-                country = data.get('country_name')
-                city = data.get('city')
-                
-                # Cache for 24 hours (86400 seconds)
-                cache.set(cache_key, {'country': country, 'city': city}, 86400)
-                
-                return country, city
-                
-        except requests.exceptions.Timeout:
-            logger.warning(f"Geolocation API timeout for IP: {ip_address}")
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Error getting geolocation for {ip_address}: {str(e)}")
-        except Exception as e:
-            logger.error(f"Unexpected error getting geolocation: {str(e)}")
-        
-        return None, None
-    
-    def _log_request(self, request):
-        """
-        Log the request details to the database with geolocation.
-        """
-        try:
-            ip_address = self._get_client_ip(request)
-            
-            # Skip logging for certain paths if needed (optional)
-            skip_paths = ['/health/', '/favicon.ico', '/static/', '/media/']
-            if any(request.path.startswith(path) for path in skip_paths):
-                return
-            
-            # Get geolocation data (can be None for private IPs)
-            country, city = self._get_geolocation(ip_address)
-            
-            # Create log entry
             RequestLog.objects.create(
                 ip_address=ip_address,
-                path=request.path[:255],  # Truncate if too long
-                user_agent=request.META.get('HTTP_USER_AGENT', '')[:500],
+                path=request.path,
                 method=request.method,
-                country=country,
-                city=city
+                user_agent=request.META.get('HTTP_USER_AGENT', ''),
+                country=geo_data.get('country', ''),
+                city=geo_data.get('city', ''),
+                latitude=geo_data.get('latitude'),
+                longitude=geo_data.get('longitude'),
+                isp=geo_data.get('isp', '')
             )
-            
-            # Debug logging
-            logger.debug(f"Logged: {ip_address} - {country} - {city} - {request.method} {request.path}")
-            
+            logger.debug(f"Logged request from IP: {ip_address} ({geo_data.get('city', 'Unknown')}, {geo_data.get('country', 'Unknown')})")
         except Exception as e:
-            logger.error(f"Error logging request: {str(e)}")
+            logger.error(f"Failed to log request: {str(e)}")
+        
+        return None
+    
+    def process_response(self, request, response):
+        """Add tracking info to response"""
+        return response
